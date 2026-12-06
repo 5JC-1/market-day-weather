@@ -88,6 +88,10 @@ def hour(
     gusts: float = 12,
     code: int = 1,
     day: date = DAY,
+    rain: float | None = None,
+    showers: float | None = None,
+    snowfall: float | None = None,
+    freezing_rain_probability: float | None = None,
 ) -> mdw.HourSample:
     tz = ZoneInfo(TZ)
     when = datetime(day.year, day.month, day.day, hour_of_day, 0, tzinfo=tz)
@@ -102,6 +106,10 @@ def hour(
         wind_speed=wind,
         wind_gusts=gusts,
         weather_code=code,
+        rain=rain,
+        showers=showers,
+        snowfall=snowfall,
+        freezing_rain_probability=freezing_rain_probability,
     )
 
 
@@ -115,7 +123,7 @@ def forecast_json(hours: list[mdw.HourSample], extra_hours: list[mdw.HourSample]
     if extra_hours:
         all_hours.extend(extra_hours)
     all_hours.sort(key=lambda h: h.time)
-    return {
+    payload = {
         "latitude": 43.5446,
         "longitude": -96.7311,
         "timezone": TZ,
@@ -130,6 +138,16 @@ def forecast_json(hours: list[mdw.HourSample], extra_hours: list[mdw.HourSample]
             "weather_code": [h.weather_code for h in all_hours],
         },
     }
+    optional = {
+        "rain": [h.rain for h in all_hours],
+        "showers": [h.showers for h in all_hours],
+        "snowfall": [h.snowfall for h in all_hours],
+        "freezing_rain_probability": [h.freezing_rain_probability for h in all_hours],
+    }
+    for name, values in optional.items():
+        if any(value is not None for value in values):
+            payload["hourly"][name] = [0.0 if value is None else value for value in values]
+    return payload
 
 
 class TestConfig(unittest.TestCase):
@@ -143,7 +161,15 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(config.market.start_hour, 8)
         self.assertEqual(config.market.end_hour, 13)
         self.assertEqual(config.product.name, "fruit pops")
+        self.assertEqual(config.units.precipitation, "inch")
         self.assertEqual(config.thresholds.nogo_weather_codes, [95, 96, 99])
+        self.assertAlmostEqual(config.thresholds.caution_total_precipitation, 0.10)
+        self.assertAlmostEqual(config.thresholds.nogo_total_precipitation, 0.30)
+        self.assertAlmostEqual(config.thresholds.caution_peak_hourly_precipitation, 0.10)
+        self.assertAlmostEqual(config.thresholds.nogo_peak_hourly_precipitation, 0.25)
+        self.assertEqual(config.thresholds.icy_road.lookback_hours, 12)
+        self.assertAlmostEqual(config.thresholds.icy_road.freezing_temperature, 32)
+        self.assertFalse(config.thresholds.icy_road.high_is_nogo)
 
     def test_missing_file(self) -> None:
         with self.assertRaises(ValueError) as ctx:
@@ -561,6 +587,344 @@ class TestLocationAndCli(unittest.TestCase):
         self.assertEqual(mdw.wmo_label(95), "thunderstorm")
         self.assertEqual(mdw.wmo_label(99), "thunderstorm with heavy hail")
         self.assertIn("123", mdw.wmo_label(123))
+
+
+WINTER = date(2026, 12, 12)  # Saturday
+WINTER_EVE = date(2026, 12, 11)
+
+
+def winter_hour(hour_of_day: int, day: date = WINTER, **kwargs) -> mdw.HourSample:
+    return hour(hour_of_day, day=day, **kwargs)
+
+
+def ice_isolated_config(**icy_overrides) -> mdw.Config:
+    """A config where temperature will not force a verdict, so ice/rain can be tested alone."""
+    config = load_cfg()
+    config.thresholds.nogo_max_temperature = -40
+    config.thresholds.go_min_temperature = -40
+    icy = config.thresholds.icy_road
+    for key, value in icy_overrides.items():
+        setattr(icy, key, value)
+    return config
+
+
+def overnight_drive(
+    evening_temp: float,
+    evening_precip: float,
+    morning_temp: float,
+    morning_precip: float = 0.0,
+    evening_code: int = 1,
+    morning_code: int = 1,
+    **morning_extra,
+) -> list[mdw.HourSample]:
+    """12-hour lookback ending at the 8 AM market start: 8 PM previous night through 8 AM."""
+    samples: list[mdw.HourSample] = []
+    for h in range(20, 24):
+        samples.append(
+            winter_hour(
+                h,
+                day=WINTER_EVE,
+                temperature=evening_temp,
+                precip=evening_precip,
+                precip_prob=10,
+                code=evening_code,
+            )
+        )
+    for h in range(0, 9):
+        temp = morning_temp if h >= 4 else evening_temp
+        precip = morning_precip if h >= 4 else evening_precip
+        code = morning_code if h >= 4 else evening_code
+        kwargs = dict(morning_extra) if h >= 4 else {}
+        samples.append(
+            winter_hour(
+                h,
+                day=WINTER,
+                temperature=temp,
+                precip=precip,
+                precip_prob=10,
+                code=code,
+                **kwargs,
+            )
+        )
+    return samples
+
+
+class TestRainfallAmounts(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = load_cfg()
+
+    def test_report_includes_total_and_peak_rainfall(self) -> None:
+        hours = [
+            hour(8, temperature=82, precip_prob=5, precip=0.02),
+            hour(9, temperature=82, precip_prob=5, precip=0.04),
+            hour(10, temperature=82, precip_prob=5, precip=0.01),
+            hour(11, temperature=82, precip_prob=5, precip=0.00),
+            hour(12, temperature=82, precip_prob=5, precip=0.00),
+        ]
+        verdict = mdw.evaluate(hours, self.config)
+        self.assertAlmostEqual(verdict.total_precip, 0.07)
+        self.assertAlmostEqual(verdict.max_precip, 0.04)
+        # 0.07 total and 0.04 peak are below the default caution thresholds.
+        self.assertEqual(verdict.decision, "GO")
+        text = mdw.format_report(
+            mdw.Report(
+                target_date=DAY,
+                location=self.config.location,
+                timezone=self.config.timezone,
+                market=self.config.market,
+                units=self.config.units,
+                product=self.config.product,
+                verdict=verdict,
+            )
+        )
+        self.assertIn("Expected rainfall: 0.07 in total, peak 0.04 in/hr", text)
+
+    def test_caution_on_total_rainfall(self) -> None:
+        # 0.03 in each of five hours = 0.15 in total, peak 0.03 (below peak caution).
+        hours = market_day(temperature=82, precip_prob=5, precip=0.03)
+        verdict = mdw.evaluate(hours, self.config)
+        self.assertEqual(verdict.decision, "CAUTION")
+        self.assertAlmostEqual(verdict.total_precip, 0.15)
+        self.assertTrue(any("Expected rainfall totals 0.15 in" in reason for reason in verdict.reasons))
+        self.assertTrue(any("caution at 0.10 in or more" in reason for reason in verdict.reasons))
+        self.assertFalse(any("Peak hourly rainfall" in reason for reason in verdict.reasons))
+
+    def test_nogo_on_total_rainfall(self) -> None:
+        hours = market_day(temperature=82, precip_prob=5, precip=0.07)
+        verdict = mdw.evaluate(hours, self.config)
+        self.assertEqual(verdict.decision, "NO-GO")
+        self.assertAlmostEqual(verdict.total_precip, 0.35)
+        self.assertTrue(any("Expected rainfall totals 0.35 in" in reason for reason in verdict.reasons))
+        self.assertTrue(any("no-go at 0.30 in or more" in reason for reason in verdict.reasons))
+        self.assertEqual(verdict.suggested_count, 0)
+
+    def test_caution_on_peak_hourly_rainfall(self) -> None:
+        hours = market_day(temperature=82, precip_prob=5, precip=0.0)
+        hours[2] = hour(10, temperature=82, precip_prob=5, precip=0.12)
+        verdict = mdw.evaluate(hours, self.config)
+        self.assertEqual(verdict.decision, "CAUTION")
+        self.assertAlmostEqual(verdict.max_precip, 0.12)
+        self.assertAlmostEqual(verdict.total_precip, 0.12)
+        joined = " ".join(verdict.reasons)
+        self.assertIn("Peak hourly rainfall reaches 0.12 in/hr", joined)
+        self.assertIn("Expected rainfall totals 0.12 in", joined)
+
+    def test_nogo_on_peak_hourly_rainfall_only(self) -> None:
+        config = load_cfg()
+        # Isolate the peak-hourly no-go from the total-rainfall no-go.
+        config.thresholds.nogo_total_precipitation = 9.99
+        config.thresholds.caution_total_precipitation = 9.99
+        hours = market_day(temperature=82, precip_prob=5, precip=0.0)
+        hours[1] = hour(9, temperature=82, precip_prob=5, precip=0.26)
+        verdict = mdw.evaluate(hours, config)
+        self.assertEqual(verdict.decision, "NO-GO")
+        self.assertAlmostEqual(verdict.max_precip, 0.26)
+        self.assertTrue(any("Peak hourly rainfall reaches 0.26 in/hr" in reason for reason in verdict.reasons))
+        self.assertTrue(any("no-go at 0.25 in/hr or more" in reason for reason in verdict.reasons))
+        self.assertFalse(any("Expected rainfall totals" in reason for reason in verdict.reasons))
+
+    def test_rainfall_thresholds_use_configured_units(self) -> None:
+        data = _cfg_dict()
+        data["units"]["precipitation"] = "mm"
+        data["thresholds"]["caution_total_precipitation"] = 2.5
+        data["thresholds"]["nogo_total_precipitation"] = 7.6
+        data["thresholds"]["caution_peak_hourly_precipitation"] = 2.5
+        data["thresholds"]["nogo_peak_hourly_precipitation"] = 6.4
+        path = write_config(data)
+        try:
+            config = mdw.load_config(path)
+        finally:
+            path.unlink()
+        hours = market_day(temperature=82, precip_prob=5, precip=3.0)
+        verdict = mdw.evaluate(hours, config)
+        self.assertEqual(verdict.decision, "NO-GO")
+        self.assertTrue(any("15.0 mm" in reason for reason in verdict.reasons))
+
+
+class TestIcyRoadRisk(unittest.TestCase):
+    def test_low_when_warm_and_dry(self) -> None:
+        hours = market_day(temperature=82, precip_prob=5, precip=0.0)
+        verdict = mdw.evaluate(hours, load_cfg())
+        self.assertEqual(verdict.icy_road.level, "Low")
+        self.assertIn("above freezing", verdict.icy_road.reason)
+        self.assertEqual(verdict.decision, "GO")
+
+    def test_low_when_cold_and_dry(self) -> None:
+        config = ice_isolated_config()
+        drive = overnight_drive(evening_temp=20, evening_precip=0.0, morning_temp=18, morning_precip=0.0)
+        market = [winter_hour(h, temperature=25, precip=0.0, precip_prob=5) for h in range(8, 13)]
+        verdict = mdw.evaluate(market, config, samples=drive + market)
+        self.assertEqual(verdict.icy_road.level, "Low")
+        self.assertIn("no meaningful precipitation", verdict.icy_road.reason)
+        self.assertEqual(verdict.decision, "GO")
+        self.assertFalse(any("Icy-road risk" in reason for reason in verdict.reasons))
+
+    def test_high_on_freezing_rain_code(self) -> None:
+        config = ice_isolated_config()
+        drive = overnight_drive(
+            evening_temp=30,
+            evening_precip=0.04,
+            morning_temp=28,
+            morning_precip=0.04,
+            evening_code=66,
+            morning_code=66,
+        )
+        market = [winter_hour(h, temperature=34, precip=0.0, precip_prob=5) for h in range(8, 13)]
+        # Include 8 AM from drive (already in drive). Market hours 8-12: replace 8 AM with market copy.
+        samples = drive + [h for h in market if h.time.hour != 8]
+        verdict = mdw.evaluate(market, config, samples=samples)
+        self.assertEqual(verdict.icy_road.level, "High")
+        self.assertIn("Freezing rain", verdict.icy_road.reason)
+        self.assertEqual(verdict.decision, "CAUTION")
+        self.assertTrue(any("Icy-road risk is High" in reason for reason in verdict.reasons))
+        self.assertTrue(any("not an official road report" in reason for reason in verdict.reasons))
+
+    def test_high_on_wet_freeze_amount(self) -> None:
+        config = ice_isolated_config()
+        # 0.02 in for many sub-freezing hours exceeds the 0.05 in high threshold.
+        drive = overnight_drive(evening_temp=25, evening_precip=0.02, morning_temp=22, morning_precip=0.02)
+        market = [winter_hour(h, temperature=30, precip=0.0, precip_prob=5) for h in range(8, 13)]
+        samples = drive + [h for h in market if h.time.hour != 8]
+        verdict = mdw.evaluate(market, config, samples=samples)
+        self.assertEqual(verdict.icy_road.level, "High")
+        self.assertIn("at or below 32°F", verdict.icy_road.reason)
+        self.assertEqual(verdict.decision, "CAUTION")
+
+    def test_high_on_refreeze(self) -> None:
+        config = ice_isolated_config()
+        samples = []
+        # Evening rain above freezing (8 PM–1 AM), then a drop to 25°F after 2 AM.
+        for h in range(20, 24):
+            samples.append(winter_hour(h, day=WINTER_EVE, temperature=36, precip=0.03, precip_prob=40, rain=0.03))
+        for h in range(0, 2):
+            samples.append(winter_hour(h, temperature=35, precip=0.03, precip_prob=40, rain=0.03))
+        for h in range(2, 9):
+            samples.append(winter_hour(h, temperature=25, precip=0.0, precip_prob=5))
+        market = [winter_hour(h, temperature=30, precip=0.0, precip_prob=5) for h in range(8, 13)]
+        samples.extend(h for h in market if h.time.hour != 8)
+        verdict = mdw.evaluate(market, config, samples=samples)
+        self.assertEqual(verdict.icy_road.level, "High")
+        self.assertIn("refreeze", verdict.icy_road.reason)
+        self.assertEqual(verdict.decision, "CAUTION")
+
+    def test_moderate_on_trace_wet_freeze(self) -> None:
+        config = ice_isolated_config()
+        samples = []
+        for h in range(20, 24):
+            samples.append(winter_hour(h, day=WINTER_EVE, temperature=40, precip=0.0, precip_prob=5))
+        for h in range(0, 7):
+            samples.append(winter_hour(h, temperature=28, precip=0.0, precip_prob=5))
+        # A single 0.02 in hour at 27°F: above moderate (0.01), below high (0.05).
+        samples.append(winter_hour(7, temperature=27, precip=0.02, precip_prob=20))
+        samples.append(winter_hour(8, temperature=28, precip=0.0, precip_prob=5))
+        market = [winter_hour(h, temperature=32, precip=0.0, precip_prob=5) for h in range(8, 13)]
+        samples.extend(h for h in market if h.time.hour != 8)
+        verdict = mdw.evaluate(market, config, samples=samples)
+        self.assertEqual(verdict.icy_road.level, "Moderate")
+        self.assertIn("Light precipitation", verdict.icy_road.reason)
+        self.assertEqual(verdict.decision, "CAUTION")
+        self.assertTrue(any("Icy-road risk is Moderate" in reason for reason in verdict.reasons))
+
+    def test_high_is_caution_by_default(self) -> None:
+        config = ice_isolated_config()
+        self.assertFalse(config.thresholds.icy_road.high_is_nogo)
+        drive = overnight_drive(
+            evening_temp=30, evening_precip=0.0, morning_temp=28, morning_precip=0.0, morning_code=67
+        )
+        market = [winter_hour(h, temperature=34, precip=0.0, precip_prob=5) for h in range(8, 13)]
+        samples = drive + [h for h in market if h.time.hour != 8]
+        verdict = mdw.evaluate(market, config, samples=samples)
+        self.assertEqual(verdict.icy_road.level, "High")
+        self.assertEqual(verdict.decision, "CAUTION")
+        self.assertGreater(verdict.suggested_count, 0)
+
+    def test_high_can_be_nogo_when_configured(self) -> None:
+        config = ice_isolated_config(high_is_nogo=True)
+        drive = overnight_drive(
+            evening_temp=30, evening_precip=0.0, morning_temp=28, morning_precip=0.0, morning_code=67
+        )
+        market = [winter_hour(h, temperature=34, precip=0.0, precip_prob=5) for h in range(8, 13)]
+        samples = drive + [h for h in market if h.time.hour != 8]
+        verdict = mdw.evaluate(market, config, samples=samples)
+        self.assertEqual(verdict.icy_road.level, "High")
+        self.assertEqual(verdict.decision, "NO-GO")
+        self.assertEqual(verdict.suggested_count, 0)
+        self.assertTrue(any("Icy-road risk is High" in reason for reason in verdict.reasons))
+
+    def test_missing_lookback_hours_is_low(self) -> None:
+        assessment = mdw.assess_icy_road_risk([], load_cfg().thresholds, load_cfg().units)
+        self.assertEqual(assessment.level, "Low")
+        self.assertIn("Not enough overnight forecast hours", assessment.reason)
+
+    def test_select_drive_hours_includes_overnight(self) -> None:
+        samples = overnight_drive(evening_temp=30, evening_precip=0.0, morning_temp=22)
+        samples.extend(winter_hour(h, temperature=25) for h in range(9, 13))
+        selected = mdw.select_drive_hours(samples, WINTER, mdw.MarketWindow(8, 13), 12)
+        hours = [(h.time.date(), h.time.hour) for h in selected]
+        self.assertIn((WINTER_EVE, 20), hours)
+        self.assertIn((WINTER, 8), hours)
+        self.assertNotIn((WINTER_EVE, 19), hours)
+        self.assertNotIn((WINTER, 9), hours)
+        self.assertEqual(len(selected), 13)  # 8 PM through 8 AM inclusive
+
+    def test_format_and_json_include_rainfall_and_ice_disclaimer(self) -> None:
+        config = load_cfg()
+        forecast = forecast_json(market_day(temperature=80, precip_prob=5, precip=0.0))
+        report = mdw.build_report(config, DAY, forecast)
+        text = mdw.format_report(report)
+        self.assertIn("Expected rainfall: 0.00 in total, peak 0.00 in/hr", text)
+        self.assertIn("Icy-road risk (estimate, not an official road report): Low", text)
+        payload = mdw.report_to_json(report)
+        self.assertEqual(payload["conditions"]["total_precipitation"], 0.0)
+        self.assertEqual(payload["conditions"]["icy_road_risk"], "Low")
+        self.assertTrue(payload["conditions"]["icy_road_is_estimate"])
+        self.assertIn("icy_road_reason", payload["conditions"])
+
+    def test_parse_hourly_reads_optional_rain_fields(self) -> None:
+        hours = market_day(temperature=77, precip_prob=12, precip=0.05, rain=0.04, showers=0.01, snowfall=0.0)
+        parsed = mdw.parse_hourly(forecast_json(hours), TZ)
+        self.assertEqual(parsed[0].rain, 0.04)
+        self.assertEqual(parsed[0].showers, 0.01)
+        self.assertEqual(parsed[0].snowfall, 0.0)
+
+    def test_parse_hourly_allows_missing_optional_fields(self) -> None:
+        hours = market_day(temperature=77, precip_prob=12)
+        parsed = mdw.parse_hourly(forecast_json(hours), TZ)
+        self.assertIsNone(parsed[0].rain)
+        self.assertIsNone(parsed[0].snowfall)
+
+    def test_fetch_forecast_requests_rain_fields_and_past_day(self) -> None:
+        captured: list[str] = []
+
+        def fake(url: str) -> dict:
+            captured.append(url)
+            return {"ok": True}
+
+        location = mdw.Location("Sioux Falls", "SD", "US", 43.5446, -96.7311)
+        units = mdw.Units("fahrenheit", "mph", "inch")
+        mdw.fetch_forecast(location, units, TZ, fetcher=fake)
+        self.assertEqual(len(captured), 1)
+        url = captured[0]
+        self.assertIn("rain", url)
+        self.assertIn("showers", url)
+        self.assertIn("snowfall", url)
+        self.assertIn("precipitation_unit=inch", url)
+        self.assertIn("past_days=1", url)
+
+    def test_missing_precip_keys_use_unit_defaults(self) -> None:
+        data = _cfg_dict()
+        # No precipitation unit or new threshold keys, as in the original config shape.
+        path = write_config(data)
+        try:
+            config = mdw.load_config(path)
+        finally:
+            path.unlink()
+        self.assertEqual(config.units.precipitation, "inch")
+        self.assertAlmostEqual(config.thresholds.caution_total_precipitation, 0.10)
+        self.assertEqual(config.thresholds.icy_road.lookback_hours, 12)
+        self.assertFalse(config.thresholds.icy_road.high_is_nogo)
+
+
 
 
 if __name__ == "__main__":

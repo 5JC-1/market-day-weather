@@ -3,7 +3,8 @@
 
 Pulls the free Open-Meteo hourly forecast (no API key) for a configured
 location and market window, scores it against adjustable thresholds, and
-prints a plain-text report with a suggested product count.
+prints a plain-text report with a suggested product count, expected rainfall,
+and an icy-road risk estimate for the morning drive.
 
 Usage:
     python3 market_day_weather.py
@@ -20,14 +21,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
-USER_AGENT = "market-day-weather/1.0 (+https://github.com/5JC-1/market-day-weather)"
+USER_AGENT = "market-day-weather/1.1 (+https://github.com/5JC-1/market-day-weather)"
 REQUEST_TIMEOUT_SEC = 20
 FORECAST_DAYS = 16
 
@@ -94,6 +95,7 @@ class MarketWindow:
 class Units:
     temperature: str  # fahrenheit | celsius
     wind: str  # mph | kmh
+    precipitation: str  # inch | mm
 
     @property
     def temp_suffix(self) -> str:
@@ -102,6 +104,10 @@ class Units:
     @property
     def wind_suffix(self) -> str:
         return "mph" if self.wind == "mph" else "km/h"
+
+    @property
+    def precip_suffix(self) -> str:
+        return "in" if self.precipitation == "inch" else "mm"
 
 
 @dataclass
@@ -115,6 +121,16 @@ class Product:
 
 
 @dataclass
+class IcyRoadThresholds:
+    lookback_hours: int
+    freezing_temperature: float
+    near_freezing_offset: float
+    moderate_wet_freeze_precip: float
+    high_wet_freeze_precip: float
+    high_is_nogo: bool
+
+
+@dataclass
 class Thresholds:
     go_min_temperature: float
     go_max_precipitation_probability: float
@@ -124,6 +140,11 @@ class Thresholds:
     nogo_max_temperature: float
     nogo_precipitation_probability: float
     nogo_weather_codes: list[int]
+    caution_total_precipitation: float
+    nogo_total_precipitation: float
+    caution_peak_hourly_precipitation: float
+    nogo_peak_hourly_precipitation: float
+    icy_road: IcyRoadThresholds
 
 
 @dataclass
@@ -147,6 +168,16 @@ class HourSample:
     wind_speed: float
     wind_gusts: float
     weather_code: int
+    rain: float | None = None
+    showers: float | None = None
+    snowfall: float | None = None
+    freezing_rain_probability: float | None = None
+
+
+@dataclass
+class IcyRoadAssessment:
+    level: str  # Low | Moderate | High
+    reason: str
 
 
 @dataclass
@@ -159,11 +190,13 @@ class Verdict:
     high_apparent: float
     max_precip_prob: float
     max_precip: float
+    total_precip: float
     max_wind: float
     max_gusts: float
     peak_weather_code: int
     suggested_count: int
     scale_temp: float
+    icy_road: IcyRoadAssessment
 
 
 @dataclass
@@ -185,6 +218,35 @@ def _require(mapping: dict[str, Any], key: str, path: str) -> Any:
     if key not in mapping:
         raise ValueError(f"config is missing required field '{path}.{key}'" if path else f"config is missing required field '{key}'")
     return mapping[key]
+
+
+
+def _optional_float(mapping: dict[str, Any], key: str, default: float) -> float:
+    if key not in mapping or mapping[key] is None:
+        return default
+    return float(mapping[key])
+
+
+def _load_icy_road_thresholds(raw: Any, precip_unit: str, temp_unit: str) -> IcyRoadThresholds:
+    data = raw if isinstance(raw, dict) else {}
+    inch = precip_unit == "inch"
+    fahrenheit = temp_unit == "fahrenheit"
+    lookback = int(data["lookback_hours"]) if data.get("lookback_hours") is not None else 12
+    if lookback < 1:
+        raise ValueError("thresholds.icy_road.lookback_hours must be at least 1")
+    high_is_nogo = data.get("high_is_nogo", False)
+    if not isinstance(high_is_nogo, bool):
+        raise ValueError("thresholds.icy_road.high_is_nogo must be true or false")
+    return IcyRoadThresholds(
+        lookback_hours=lookback,
+        freezing_temperature=_optional_float(data, "freezing_temperature", 32.0 if fahrenheit else 0.0),
+        near_freezing_offset=_optional_float(data, "near_freezing_offset", 3.0 if fahrenheit else 2.0),
+        moderate_wet_freeze_precip=_optional_float(
+            data, "moderate_wet_freeze_precip", 0.01 if inch else 0.3
+        ),
+        high_wet_freeze_precip=_optional_float(data, "high_wet_freeze_precip", 0.05 if inch else 1.3),
+        high_is_nogo=high_is_nogo,
+    )
 
 
 def load_config(path: Path) -> Config:
@@ -223,6 +285,12 @@ def load_config(path: Path) -> Config:
         raise ValueError("units.temperature must be 'fahrenheit' or 'celsius'")
     if wind_unit not in {"mph", "kmh"}:
         raise ValueError("units.wind must be 'mph' or 'kmh'")
+    if "precipitation" in units:
+        precip_unit = str(units["precipitation"]).lower()
+    else:
+        precip_unit = "inch" if temp_unit == "fahrenheit" else "mm"
+    if precip_unit not in {"inch", "mm"}:
+        raise ValueError("units.precipitation must be 'inch' or 'mm'")
 
     scale_using = str(_require(product, "scale_using", "product"))
     if scale_using not in {"apparent_temperature", "temperature"}:
@@ -261,7 +329,7 @@ def load_config(path: Path) -> Config:
         ),
         timezone=timezone,
         market=MarketWindow(start_hour=start_hour, end_hour=end_hour),
-        units=Units(temperature=temp_unit, wind=wind_unit),
+        units=Units(temperature=temp_unit, wind=wind_unit, precipitation=precip_unit),
         product=Product(
             name=str(_require(product, "name", "product")),
             base_count=int(_require(product, "base_count", "product")),
@@ -285,6 +353,19 @@ def load_config(path: Path) -> Config:
                 _require(thresholds, "nogo_precipitation_probability", "thresholds")
             ),
             nogo_weather_codes=list(codes),
+            caution_total_precipitation=_optional_float(
+                thresholds, "caution_total_precipitation", 0.10 if precip_unit == "inch" else 2.5
+            ),
+            nogo_total_precipitation=_optional_float(
+                thresholds, "nogo_total_precipitation", 0.30 if precip_unit == "inch" else 7.6
+            ),
+            caution_peak_hourly_precipitation=_optional_float(
+                thresholds, "caution_peak_hourly_precipitation", 0.10 if precip_unit == "inch" else 2.5
+            ),
+            nogo_peak_hourly_precipitation=_optional_float(
+                thresholds, "nogo_peak_hourly_precipitation", 0.25 if precip_unit == "inch" else 6.4
+            ),
+            icy_road=_load_icy_road_thresholds(thresholds.get("icy_road"), precip_unit, temp_unit),
         ),
         source_path=path,
     )
@@ -397,6 +478,9 @@ def fetch_forecast(location: Location, units: Units, timezone: str, fetcher=http
                 "apparent_temperature",
                 "precipitation_probability",
                 "precipitation",
+                "rain",
+                "showers",
+                "snowfall",
                 "wind_speed_10m",
                 "wind_gusts_10m",
                 "weather_code",
@@ -404,8 +488,10 @@ def fetch_forecast(location: Location, units: Units, timezone: str, fetcher=http
         ),
         "temperature_unit": units.temperature,
         "wind_speed_unit": units.wind,
+        "precipitation_unit": units.precipitation,
         "timezone": timezone,
         "forecast_days": FORECAST_DAYS,
+        "past_days": 1,
     }
     url = f"{FORECAST_URL}?{urllib.parse.urlencode(params)}"
     return fetcher(url)
@@ -426,6 +512,17 @@ HOURLY_FIELDS = (
     "weather_code",
 )
 
+# Used for rainfall totals and icy-road estimates when the API provides them.
+OPTIONAL_HOURLY_FIELDS = (
+    "rain",
+    "showers",
+    "snowfall",
+    "freezing_rain_probability",
+)
+
+# WMO codes for freezing drizzle / freezing rain.
+FREEZING_PRECIP_CODES = {56, 57, 66, 67}
+
 
 def parse_hourly(forecast: dict[str, Any], timezone: str) -> list[HourSample]:
     hourly = forecast.get("hourly")
@@ -441,6 +538,12 @@ def parse_hourly(forecast: dict[str, Any], timezone: str) -> list[HourSample]:
     for name in HOURLY_FIELDS:
         if len(hourly[name]) != length:
             raise RuntimeError(f"Forecast hourly field '{name}' does not match the time array length.")
+    optional_present = []
+    for name in OPTIONAL_HOURLY_FIELDS:
+        if name in hourly:
+            if len(hourly[name]) != length:
+                raise RuntimeError(f"Forecast hourly field '{name}' does not match the time array length.")
+            optional_present.append(name)
 
     samples: list[HourSample] = []
     for i, stamp in enumerate(times):
@@ -460,6 +563,12 @@ def parse_hourly(forecast: dict[str, Any], timezone: str) -> list[HourSample]:
                 wind_speed=_num(hourly["wind_speed_10m"][i]),
                 wind_gusts=_num(hourly["wind_gusts_10m"][i]),
                 weather_code=int(hourly["weather_code"][i] or 0),
+                rain=_optional_series(hourly, "rain", i, optional_present),
+                showers=_optional_series(hourly, "showers", i, optional_present),
+                snowfall=_optional_series(hourly, "snowfall", i, optional_present),
+                freezing_rain_probability=_optional_series(
+                    hourly, "freezing_rain_probability", i, optional_present
+                ),
             )
         )
     return samples
@@ -469,6 +578,30 @@ def _num(value: Any) -> float:
     if value is None:
         return 0.0
     return float(value)
+
+
+def _optional_series(hourly: dict[str, Any], name: str, index: int, present: list[str]) -> float | None:
+    if name not in present:
+        return None
+    value = hourly[name][index]
+    if value is None:
+        return None
+    return float(value)
+
+
+def select_drive_hours(
+    samples: list[HourSample],
+    target: date,
+    market: MarketWindow,
+    lookback_hours: int,
+) -> list[HourSample]:
+    """Hours from lookback before market start through the market start hour (the morning drive)."""
+    if not samples:
+        return []
+    tz = samples[0].time.tzinfo
+    end = datetime(target.year, target.month, target.day, market.start_hour, tzinfo=tz)
+    start = end - timedelta(hours=lookback_hours)
+    return [hour for hour in samples if start <= hour.time <= end]
 
 
 def select_market_hours(samples: list[HourSample], target: date, market: MarketWindow) -> list[HourSample]:
@@ -504,13 +637,179 @@ def _round_prob(value: float) -> int:
     return int(round(value))
 
 
-def score_hours(hours: list[HourSample], thresholds: Thresholds, units: Units) -> tuple[str, list[str]]:
+def _fmt_precip(value: float, units: Units) -> str:
+    if units.precipitation == "inch":
+        return f"{value:.2f} {units.precip_suffix}"
+    return f"{value:.1f} {units.precip_suffix}"
+
+
+def _hour_liquid_precip(hour: HourSample) -> float:
+    parts = [value for value in (hour.rain, hour.showers) if value is not None]
+    if parts:
+        return sum(parts)
+    return hour.precipitation
+
+
+def _hour_has_moisture(hour: HourSample) -> bool:
+    if hour.precipitation > 0:
+        return True
+    if hour.rain is not None and hour.rain > 0:
+        return True
+    if hour.showers is not None and hour.showers > 0:
+        return True
+    if hour.snowfall is not None and hour.snowfall > 0:
+        return True
+    return False
+
+
+def _is_freezing_precip(hour: HourSample) -> bool:
+    if hour.weather_code in FREEZING_PRECIP_CODES:
+        return True
+    if hour.freezing_rain_probability is not None and hour.freezing_rain_probability >= 50:
+        return True
+    return False
+
+
+def assess_icy_road_risk(hours: list[HourSample], thresholds: Thresholds, units: Units) -> IcyRoadAssessment:
+    """Estimate morning-drive ice risk from overnight and start-hour forecast conditions.
+
+    This is an estimate from the hourly forecast, not an official road report.
+    """
+    icy = thresholds.icy_road
+    if not hours:
+        return IcyRoadAssessment(
+            "Low",
+            "Not enough overnight forecast hours to estimate icy-road risk.",
+        )
+
+    hours = sorted(hours, key=lambda item: item.time)
+    freeze = icy.freezing_temperature
+    near = freeze + icy.near_freezing_offset
+    min_temp = min(hour.temperature for hour in hours)
+    total_precip = sum(hour.precipitation for hour in hours)
+    wet_freeze_precip = 0.0
+    liquid_before_freeze = 0.0
+    saw_liquid_above_freeze = False
+    refreeze = False
+
+    for hour in hours:
+        liquid = _hour_liquid_precip(hour)
+        moist = _hour_has_moisture(hour)
+        if moist and hour.temperature <= freeze:
+            # Prefer liquid/total precipitation in the configured unit; count
+            # snowfall-only hours as at least the moderate threshold so snow
+            # at or below freezing is not ignored when precipitation is 0.
+            if hour.precipitation > 0:
+                wet_freeze_precip += hour.precipitation
+            elif liquid > 0:
+                wet_freeze_precip += liquid
+            else:
+                wet_freeze_precip += icy.moderate_wet_freeze_precip
+        if (liquid > 0 or (hour.precipitation > 0 and hour.temperature > freeze)) and hour.temperature > freeze:
+            saw_liquid_above_freeze = True
+            liquid_before_freeze += liquid if liquid > 0 else hour.precipitation
+        if saw_liquid_above_freeze and hour.temperature <= freeze:
+            refreeze = True
+
+    freezing_precip_hours = [hour for hour in hours if _is_freezing_precip(hour)]
+
+    if freezing_precip_hours:
+        codes = sorted({hour.weather_code for hour in freezing_precip_hours if hour.weather_code in FREEZING_PRECIP_CODES})
+        if codes:
+            labels = ", ".join(wmo_label(code) for code in codes)
+            reason = (
+                f"Freezing rain or freezing drizzle is in the overnight or morning-drive forecast ({labels})."
+            )
+        else:
+            peak = max(hour.freezing_rain_probability or 0 for hour in freezing_precip_hours)
+            reason = (
+                f"Freezing-rain chance reaches {_round_prob(peak)}% overnight or during the morning drive."
+            )
+        return IcyRoadAssessment("High", reason)
+
+    if wet_freeze_precip >= icy.high_wet_freeze_precip:
+        return IcyRoadAssessment(
+            "High",
+            (
+                f"About {_fmt_precip(wet_freeze_precip, units)} of precipitation falls at or below "
+                f"{_fmt_temp(freeze, units)} overnight or during the morning drive."
+            ),
+        )
+
+    if refreeze and liquid_before_freeze >= icy.high_wet_freeze_precip:
+        return IcyRoadAssessment(
+            "High",
+            (
+                f"About {_fmt_precip(liquid_before_freeze, units)} of rain falls, then the temperature "
+                f"drops to {_fmt_temp(min_temp, units)}, a refreeze pattern for the morning drive."
+            ),
+        )
+
+    if wet_freeze_precip >= icy.moderate_wet_freeze_precip:
+        return IcyRoadAssessment(
+            "Moderate",
+            (
+                f"Light precipitation ({_fmt_precip(wet_freeze_precip, units)}) falls at or below "
+                f"{_fmt_temp(freeze, units)} overnight or during the morning drive."
+            ),
+        )
+
+    if refreeze and liquid_before_freeze >= icy.moderate_wet_freeze_precip:
+        return IcyRoadAssessment(
+            "Moderate",
+            (
+                f"Light rain ({_fmt_precip(liquid_before_freeze, units)}) is followed by a drop to "
+                f"{_fmt_temp(min_temp, units)}, so leftover moisture could refreeze."
+            ),
+        )
+
+    if min_temp <= near and total_precip >= icy.moderate_wet_freeze_precip:
+        return IcyRoadAssessment(
+            "Moderate",
+            (
+                f"The overnight low is {_fmt_temp(min_temp, units)} with "
+                f"{_fmt_precip(total_precip, units)} of precipitation in the lookback window."
+            ),
+        )
+
+    if min_temp <= freeze:
+        return IcyRoadAssessment(
+            "Low",
+            (
+                f"The overnight low is {_fmt_temp(min_temp, units)}, but no meaningful precipitation "
+                f"is forecast, so icy-road risk looks low."
+            ),
+        )
+
+    return IcyRoadAssessment(
+        "Low",
+        (
+            f"Temps stay above freezing (low {_fmt_temp(min_temp, units)}) and no ice pattern "
+            f"shows up in the overnight forecast."
+        ),
+    )
+
+
+def _icy_reason_line(icy: IcyRoadAssessment) -> str:
+    return (
+        f"Icy-road risk is {icy.level} (estimate, not an official road report): {icy.reason}"
+    )
+
+
+def score_hours(
+    hours: list[HourSample],
+    thresholds: Thresholds,
+    units: Units,
+    icy: IcyRoadAssessment | None = None,
+) -> tuple[str, list[str]]:
     """Apply worst-hour logic. NO-GO beats CAUTION beats GO."""
     if not hours:
         raise RuntimeError("No forecast hours fall inside the configured market window for that date.")
 
     high_temp = max(h.temperature for h in hours)
     max_precip_prob = max(h.precipitation_probability for h in hours)
+    total_precip = sum(h.precipitation for h in hours)
+    max_precip = max(h.precipitation for h in hours)
     max_wind = max(h.wind_speed for h in hours)
     max_gusts = max(h.wind_gusts for h in hours)
     storm_hours = [h for h in hours if h.weather_code in set(thresholds.nogo_weather_codes)]
@@ -530,6 +829,18 @@ def score_hours(hours: list[HourSample], thresholds: Thresholds, units: Units) -
             f"Rain chance reaches {_round_prob(max_precip_prob)}% "
             f"(no-go at {_round_prob(thresholds.nogo_precipitation_probability)}% or higher)."
         )
+    if total_precip >= thresholds.nogo_total_precipitation:
+        nogo_reasons.append(
+            f"Expected rainfall totals {_fmt_precip(total_precip, units)} during market hours "
+            f"(no-go at {_fmt_precip(thresholds.nogo_total_precipitation, units)} or more)."
+        )
+    if max_precip >= thresholds.nogo_peak_hourly_precipitation:
+        nogo_reasons.append(
+            f"Peak hourly rainfall reaches {_fmt_precip(max_precip, units)}/hr "
+            f"(no-go at {_fmt_precip(thresholds.nogo_peak_hourly_precipitation, units)}/hr or more)."
+        )
+    if icy is not None and icy.level == "High" and thresholds.icy_road.high_is_nogo:
+        nogo_reasons.append(_icy_reason_line(icy))
     if nogo_reasons:
         return "NO-GO", nogo_reasons
 
@@ -549,6 +860,18 @@ def score_hours(hours: list[HourSample], thresholds: Thresholds, units: Units) -
             f"Rain chance reaches {_round_prob(max_precip_prob)}% "
             f"(caution at {_round_prob(thresholds.caution_precipitation_probability)}% or higher)."
         )
+    if total_precip >= thresholds.caution_total_precipitation:
+        caution_reasons.append(
+            f"Expected rainfall totals {_fmt_precip(total_precip, units)} during market hours "
+            f"(caution at {_fmt_precip(thresholds.caution_total_precipitation, units)} or more)."
+        )
+    if max_precip >= thresholds.caution_peak_hourly_precipitation:
+        caution_reasons.append(
+            f"Peak hourly rainfall reaches {_fmt_precip(max_precip, units)}/hr "
+            f"(caution at {_fmt_precip(thresholds.caution_peak_hourly_precipitation, units)}/hr or more)."
+        )
+    if icy is not None and icy.level in {"High", "Moderate"}:
+        caution_reasons.append(_icy_reason_line(icy))
     if high_temp < thresholds.go_min_temperature:
         caution_reasons.append(
             f"It is not quite warm enough for a clear go: the high is {_fmt_temp(high_temp, units)} "
@@ -590,8 +913,17 @@ def _band_multiplier(scale_temp: float, bands: list[dict[str, Any]]) -> float:
 def evaluate(
     hours: list[HourSample],
     config: Config,
+    samples: list[HourSample] | None = None,
 ) -> Verdict:
-    decision, reasons = score_hours(hours, config.thresholds, config.units)
+    target = hours[0].time.date() if hours else None
+    if samples is not None and target is not None:
+        drive_hours = select_drive_hours(
+            samples, target, config.market, config.thresholds.icy_road.lookback_hours
+        )
+    else:
+        drive_hours = hours
+    icy = assess_icy_road_risk(drive_hours, config.thresholds, config.units)
+    decision, reasons = score_hours(hours, config.thresholds, config.units, icy=icy)
     high_temp = max(h.temperature for h in hours)
     low_temp = min(h.temperature for h in hours)
     high_apparent = max(h.apparent_temperature for h in hours)
@@ -618,11 +950,13 @@ def evaluate(
         high_apparent=high_apparent,
         max_precip_prob=max(h.precipitation_probability for h in hours),
         max_precip=max(h.precipitation for h in hours),
+        total_precip=sum(h.precipitation for h in hours),
         max_wind=max(h.wind_speed for h in hours),
         max_gusts=max(h.wind_gusts for h in hours),
         peak_weather_code=peak.weather_code,
         suggested_count=scale_product_count(scale_temp, config.product, decision),
         scale_temp=scale_temp,
+        icy_road=icy,
     )
 
 
@@ -675,8 +1009,10 @@ def format_report(report: Report) -> str:
             f"  High: {_fmt_temp(v.high_temp, units)} (feels like {_fmt_temp(v.high_apparent, units)})",
             f"  Low:  {_fmt_temp(v.low_temp, units)}",
             f"  Max rain chance: {_round_prob(v.max_precip_prob)}%",
+            f"  Expected rainfall: {_fmt_precip(v.total_precip, units)} total, peak {_fmt_precip(v.max_precip, units)}/hr",
             f"  Peak wind: {_fmt_wind(v.max_wind, units)}, gusts {_fmt_wind(v.max_gusts, units)}",
             f"  Conditions: {wmo_label(v.peak_weather_code)}",
+            f"  Icy-road risk (estimate, not an official road report): {v.icy_road.level} — {v.icy_road.reason}",
             "",
         ]
     )
@@ -718,11 +1054,15 @@ def report_to_json(report: Report) -> dict[str, Any]:
             "low_temperature": v.low_temp,
             "high_apparent_temperature": v.high_apparent,
             "max_precipitation_probability": v.max_precip_prob,
+            "total_precipitation": v.total_precip,
             "max_precipitation": v.max_precip,
             "max_wind_speed": v.max_wind,
             "max_wind_gusts": v.max_gusts,
             "peak_weather_code": v.peak_weather_code,
             "peak_weather": wmo_label(v.peak_weather_code),
+            "icy_road_risk": v.icy_road.level,
+            "icy_road_reason": v.icy_road.reason,
+            "icy_road_is_estimate": True,
         },
         "suggested_count": v.suggested_count,
         "hours": [
@@ -732,6 +1072,10 @@ def report_to_json(report: Report) -> dict[str, Any]:
                 "apparent_temperature": hour.apparent_temperature,
                 "precipitation_probability": hour.precipitation_probability,
                 "precipitation": hour.precipitation,
+                "rain": hour.rain,
+                "showers": hour.showers,
+                "snowfall": hour.snowfall,
+                "freezing_rain_probability": hour.freezing_rain_probability,
                 "wind_speed": hour.wind_speed,
                 "wind_gusts": hour.wind_gusts,
                 "weather_code": hour.weather_code,
@@ -796,7 +1140,7 @@ def build_report(config: Config, target: date, forecast: dict[str, Any]) -> Repo
             f"{config.market.start_hour}:00 and {config.market.end_hour}:00. "
             "Pick a date inside the forecast range."
         )
-    verdict = evaluate(hours, config)
+    verdict = evaluate(hours, config, samples=samples)
     return Report(
         target_date=target,
         location=config.location,

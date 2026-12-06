@@ -13,7 +13,8 @@
   },
   "units": {
     "temperature": "fahrenheit",
-    "wind": "mph"
+    "wind": "mph",
+    "precipitation": "inch"
   },
   "product": {
     "name": "fruit pops",
@@ -38,6 +39,18 @@
     "caution_precipitation_probability": 40,
     "nogo_max_temperature": 50,
     "nogo_precipitation_probability": 70,
-    "nogo_weather_codes": [95, 96, 99]
+    "nogo_weather_codes": [95, 96, 99],
+    "caution_total_precipitation": 0.10,
+    "nogo_total_precipitation": 0.30,
+    "caution_peak_hourly_precipitation": 0.10,
+    "nogo_peak_hourly_precipitation": 0.25,
+    "icy_road": {
+      "lookback_hours": 12,
+      "freezing_temperature": 32,
+      "near_freezing_offset": 3,
+      "moderate_wet_freeze_precip": 0.01,
+      "high_wet_freeze_precip": 0.05,
+      "high_is_nogo": false
+    }
   }
 }

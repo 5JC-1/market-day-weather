@@ -1,6 +1,6 @@
 # market-day-weather
 
-A small morning report for farmers-market vendors. It pulls the free [Open-Meteo](https://open-meteo.com/) hourly forecast (no API key) for your market hours and prints a plain-text **GO**, **CAUTION**, or **NO-GO**, the reasons, and a suggested product count.
+A small morning report for farmers-market vendors. It pulls the free [Open-Meteo](https://open-meteo.com/) hourly forecast (no API key) for your market hours and prints a plain-text **GO**, **CAUTION**, or **NO-GO**, the reasons, expected rainfall during market hours, an icy-road risk estimate for the morning drive, and a suggested product count.
 
 The default setup is frozen fruit pops at a market in Sioux Falls, South Dakota. Every rule, hour, location, and product setting lives in one `config.json`, so another vendor can reuse the same script as a template — a coffee cart, a food truck, a garden stand — by editing that file.
 
@@ -47,8 +47,10 @@ During market hours:
   High: 82°F (feels like 84°F)
   Low:  74°F
   Max rain chance: 45%
+  Expected rainfall: 0.12 in total, peak 0.06 in/hr
   Peak wind: 9 mph, gusts 14 mph
   Conditions: partly cloudy
+  Icy-road risk (estimate, not an official road report): Low — Temps stay above freezing (low 74°F) and no ice pattern shows up in the overnight forecast.
 
 Suggested bring: 104 fruit pops (scaled from feels like 84°F).
 
@@ -63,9 +65,9 @@ The script looks at every hourly forecast slot in the market window and uses the
 
 | Verdict | When it fires (all thresholds are in `config.json`) |
 | --- | --- |
-| **NO-GO** | The high stays below `nogo_max_temperature`, or a thunderstorm weather code (`95`, `96`, or `99` by default) appears, or rain chance reaches `nogo_precipitation_probability` (default 70%). |
-| **CAUTION** | Sustained wind or gusts reach their caution thresholds, rain chance reaches `caution_precipitation_probability` (default 40%), the high is below the go temperature, or it is warm but not quite dry enough for a clear go. |
-| **GO** | The high is at or above `go_min_temperature` and rain chance stays at or below `go_max_precipitation_probability`, with no wind, storm, or rain flags. |
+| **NO-GO** | The high stays below `nogo_max_temperature`, or a thunderstorm weather code (`95`, `96`, or `99` by default) appears, or rain chance reaches `nogo_precipitation_probability` (default 70%), or total or peak hourly rainfall reaches its no-go amount, or icy-road risk is High *and* `icy_road.high_is_nogo` is true. |
+| **CAUTION** | Sustained wind or gusts reach their caution thresholds, rain chance reaches `caution_precipitation_probability` (default 40%), total or peak hourly rainfall reaches its caution amount, icy-road risk is Moderate or High (High is caution by default), the high is below the go temperature, or it is warm but not quite dry enough for a clear go. |
+| **GO** | The high is at or above `go_min_temperature` and rain chance stays at or below `go_max_precipitation_probability`, with no wind, storm, rain-amount, or icy-road flags. |
 
 Every triggered reason is listed in plain words. NO-GO always wins over CAUTION, and CAUTION wins over GO.
 
@@ -91,6 +93,7 @@ When you change cities, also change `timezone` to the local IANA name (`America/
 - `market.start_hour` / `market.end_hour` — local hours, 24-hour clock, end exclusive.
 - `units.temperature` — `fahrenheit` or `celsius`.
 - `units.wind` — `mph` or `kmh`.
+- `units.precipitation` — `inch` or `mm`. If omitted, the script uses `inch` with Fahrenheit and `mm` with Celsius. Rainfall thresholds are in this same unit; change the numbers when you change the unit. The script does not convert them for you.
 - `timezone` — used for "today" and for asking Open-Meteo for local hours.
 
 ### Product and quantity bands
@@ -122,11 +125,47 @@ When you change cities, also change `timezone` to the local IANA name (`America/
   "caution_precipitation_probability": 40,
   "nogo_max_temperature": 50,
   "nogo_precipitation_probability": 70,
-  "nogo_weather_codes": [95, 96, 99]
+  "nogo_weather_codes": [95, 96, 99],
+  "caution_total_precipitation": 0.10,
+  "nogo_total_precipitation": 0.30,
+  "caution_peak_hourly_precipitation": 0.10,
+  "nogo_peak_hourly_precipitation": 0.25,
+  "icy_road": {
+    "lookback_hours": 12,
+    "freezing_temperature": 32,
+    "near_freezing_offset": 3,
+    "moderate_wet_freeze_precip": 0.01,
+    "high_wet_freeze_precip": 0.05,
+    "high_is_nogo": false
+  }
 }
 ```
 
-Temperatures are in your configured unit. Wind thresholds use your configured wind unit. Precipitation probability is a percent. Weather codes are WMO codes from Open-Meteo; 95 / 96 / 99 are thunderstorms (plain, slight hail, heavy hail).
+Temperatures are in your configured unit. Wind thresholds use your configured wind unit. Precipitation probability is a percent. Rainfall amounts (`caution_total_precipitation`, `nogo_total_precipitation`, `caution_peak_hourly_precipitation`, `nogo_peak_hourly_precipitation`, and the icy-road precip cutoffs) use `units.precipitation`. Weather codes are WMO codes from Open-Meteo; 95 / 96 / 99 are thunderstorms (plain, slight hail, heavy hail).
+
+### Rain amounts
+
+The report always shows **expected total rainfall** over the market window and the **peak hourly amount**, in inches or millimeters as configured. Those same totals and peaks feed the go / caution / no-go rules:
+
+- Default caution: 0.10 in total, or a 0.10 in/hr peak (about 2.5 mm).
+- Default no-go: 0.30 in total, or a 0.25 in/hr peak (about 7.6 mm / 6.4 mm).
+
+The totals come from Open-Meteo's hourly `precipitation` field (rain + showers + snow water equivalent). If you switch `units.precipitation` to `mm`, set the four amount thresholds in millimeters too.
+
+### Icy-road risk
+
+The script also estimates **Low / Moderate / High** icy-road risk for the morning drive. It looks at the `lookback_hours` before market start through the start hour itself (12 hours by default, so 8:00 PM through 8:00 AM for an 8:00 AM market). It uses temperature, precipitation, rain, showers, snowfall, and freezing-rain or freezing-drizzle weather codes (56, 57, 66, 67). A High or Moderate result is listed as a reason and becomes a **CAUTION** by default. Set `icy_road.high_is_nogo` to `true` if a High estimate should cancel the day.
+
+This is an estimate from the hourly forecast, **not an official road report**. Check local road conditions and treated-road status before you drive.
+
+Default cutoffs (Fahrenheit and inches, matching the Sioux Falls config):
+
+- `freezing_temperature`: 32 (°F; use 0 if you switch to Celsius).
+- `near_freezing_offset`: 3 (°F; use 2 with Celsius).
+- `moderate_wet_freeze_precip`: 0.01 in of precipitation at or below freezing, or a light rain-then-refreeze pattern.
+- `high_wet_freeze_precip`: 0.05 in at or below freezing, a stronger refreeze, or any freezing rain / freezing drizzle in the lookback window.
+
+If the forecast does not include enough overnight hours, the estimate is Low and the reason says so. The fetch asks Open-Meteo for the previous day (`past_days=1`) so a morning run can still see last night's hours.
 
 ## Reuse it as a template
 
@@ -152,7 +191,7 @@ Redirect or pipe the output however you like (mail, a text file, a printer). Thi
 
 Hourly forecast and geocoding come from [Open-Meteo](https://open-meteo.com/), used here under the [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/) license. Please keep this attribution if you share or build on the project.
 
-Variables requested: `temperature_2m`, `apparent_temperature`, `precipitation_probability`, `precipitation`, `wind_speed_10m`, `wind_gusts_10m`, and `weather_code`.
+Variables requested: `temperature_2m`, `apparent_temperature`, `precipitation_probability`, `precipitation`, `rain`, `showers`, `snowfall`, `wind_speed_10m`, `wind_gusts_10m`, and `weather_code`. The request also sets `precipitation_unit` and `past_days=1` so rainfall is in the configured unit and last night's hours are available for the icy-road estimate.
 
 If the network is down, the script prints a short error and exits; it does not crash with a stack trace for ordinary connection failures.
 

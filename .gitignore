@@ -15,3 +15,6 @@ venv/
 htmlcov/
 .DS_Store
 *.log
+
+# Local dated backups (do not commit)
+*.bak-*
